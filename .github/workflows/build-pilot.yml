@@ -1,0 +1,87 @@
+name: Build HPM OmniRoute pilot
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+  packages: write
+concurrency:
+  group: hpm-pilot-build
+  cancel-in-progress: false
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      UPSTREAM_SHA: 73b23ce0511bbe648fc45393fe2db5462e9654c1
+      PATCH_SHA256: 29df5cd3986c9abee01ddaa8534f8d18854b281c4eeda4edc72830f9f842bdb3
+    steps:
+      - name: Fetch exact public source and reviewed patch
+        shell: bash
+        run: |
+          set -euo pipefail
+          git init pipeline
+          git -C pipeline fetch --depth=1 "https://github.com/$GITHUB_REPOSITORY.git" "$GITHUB_SHA"
+          git -C pipeline checkout --detach FETCH_HEAD
+          test "$(git -C pipeline rev-parse HEAD)" = "$GITHUB_SHA"
+          echo "$PATCH_SHA256  pipeline/hpm-omniroute.patch" | sha256sum -c -
+          git init upstream
+          git -C upstream fetch --depth=1 https://github.com/cheaper-inference/OmniRoute.git "$UPSTREAM_SHA"
+          git -C upstream checkout --detach FETCH_HEAD
+          test "$(git -C upstream rev-parse HEAD)" = "$UPSTREAM_SHA"
+          git -C upstream apply --check "$PWD/pipeline/hpm-omniroute.patch"
+          git -C upstream apply "$PWD/pipeline/hpm-omniroute.patch"
+          git -C upstream diff --check
+          df -h .
+          free -h
+      - name: Build offline-test candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker build --target runner-base --build-arg OMNIROUTE_USE_TURBOPACK=0 --build-arg OMNIROUTE_BUILD_MEMORY_MB=6144 --build-arg OMNIROUTE_BUILD_WORKERS=2 --label "org.opencontainers.image.revision=$GITHUB_SHA" --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" -t hpm-omniroute:candidate upstream
+      - name: Repeat the 60 unit tests without network
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run --rm --pull=never --network none --read-only --cap-drop ALL --security-opt no-new-privileges:true --memory 512m --pids-limit 128 -e NODE_OPTIONS=--max-old-space-size=256 -v "$PWD/upstream:/work:ro" -w /work --entrypoint node hpm-omniroute:candidate --test 'tests/unit/hpm-*.test.mjs'
+      - name: Smoke test compiled image offline
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          envfile="$(mktemp)"
+          trap 'docker rm -f -v hpm-candidate-smoke >/dev/null 2>&1 || true; rm -f "$envfile"' EXIT
+          {
+            printf 'JWT_SECRET=%s\n' "$(openssl rand -hex 32)"
+            printf 'API_KEY_SECRET=%s\n' "$(openssl rand -hex 32)"
+            printf 'INITIAL_PASSWORD=%s\n' "$(openssl rand -hex 32)"
+          } > "$envfile"
+          docker run -d --name hpm-candidate-smoke --pull=never --network none --cap-drop ALL --security-opt no-new-privileges:true --memory 1024m --pids-limit 256 --env-file "$envfile" -e REQUIRE_API_KEY=true -e ARENA_ELO_SYNC_ENABLED=false -e OPENROUTER_PROVIDER_STATS_ENABLED=false -e PRICING_SYNC_ENABLED=false hpm-omniroute:candidate
+          test "$(docker inspect -f '{{.HostConfig.NetworkMode}}' hpm-candidate-smoke)" = none
+          for i in $(seq 1 60); do
+            status="$(docker inspect -f '{{.State.Health.Status}}' hpm-candidate-smoke)"
+            if [ "$status" = healthy ]; then
+              echo "Offline startup smoke passed"
+              exit 0
+            fi
+            if [ "$(docker inspect -f '{{.State.Running}}' hpm-candidate-smoke)" != true ]; then
+              echo "Candidate exited"
+              exit 1
+            fi
+            sleep 5
+          done
+          echo "Offline startup smoke timed out"
+          exit 1
+      - name: Publish experimental candidate to GHCR
+        shell: bash
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          trap 'docker logout ghcr.io >/dev/null 2>&1 || true' EXIT
+          image="ghcr.io/${GITHUB_REPOSITORY,,}:3.8.54-hpm.1-${GITHUB_SHA:0:12}"
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker tag hpm-omniroute:candidate "$image"
+          docker push "$image"
+          docker image inspect "$image" --format '{{json .RepoDigests}}'
+          printf 'Experimental candidate: %s\n' "$image" >> "$GITHUB_STEP_SUMMARY"
+          echo 'Offline startup and unit tests only; no authorization for real inference.' >> "$GITHUB_STEP_SUMMARY"
