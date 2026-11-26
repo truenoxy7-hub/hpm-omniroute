@@ -1,0 +1,768 @@
+diff --git a/open-sse/executors/defaultResolver.ts b/open-sse/executors/defaultResolver.ts
+index 1cde94c8..7db38765 100644
+--- a/open-sse/executors/defaultResolver.ts
++++ b/open-sse/executors/defaultResolver.ts
+@@ -1,3 +1,4 @@
++import { assertHpmPilotProvider } from "./hpmPilotPolicy.mjs";
+ import { DefaultExecutor } from "./default.ts";
+ import { MuseCodeExecutor } from "./muse-code.ts";
+ 
+@@ -5,6 +6,7 @@ const defaultExecutorCache = new Map<string, DefaultExecutor>();
+ 
+ /** Resolve the shared fallback executor without initializing the specialized executor registry. */
+ export function getDefaultExecutor(provider: string): DefaultExecutor {
++  assertHpmPilotProvider(provider);
+   let executor = defaultExecutorCache.get(provider);
+   if (!executor) {
+     executor = provider === "muse-code" ? new MuseCodeExecutor() : new DefaultExecutor(provider);
+diff --git a/open-sse/executors/dispatchPin.ts b/open-sse/executors/dispatchPin.ts
+index c0bc35d1..e2e8ef11 100644
+--- a/open-sse/executors/dispatchPin.ts
++++ b/open-sse/executors/dispatchPin.ts
+@@ -1,3 +1,5 @@
++import { assertHpmPilotProvider } from "./hpmPilotPolicy.mjs";
++import { guardXkiroDispatch } from "./xkiroHpmDispatch.mjs";
+ import { isLocalProvider, isSelfHostedChatProvider } from "@/shared/constants/providers";
+ import {
+   parseAndValidateNonMetadataUrl,
+@@ -83,6 +85,15 @@ export function dispatchGuarded(
+   init: RequestInit,
+   credentials?: DispatchCredentials
+ ): Promise<Response> {
++  assertHpmPilotProvider(provider);
++  if (provider === "xkiro") {
++    return guardXkiroDispatch(
++      url, init, credentials,
++      (u, opts) => dispatchOnce(
++        provider, u, opts, credentials, false
++      )
++    );
++  }
+   // A caller that pinned a redirect mode (strict validation: "error") keeps it.
+   if (init.redirect) return dispatchOnce(provider, url, init, credentials, false);
+   return dispatchFollowingRedirects(provider, url, init, credentials);
+diff --git a/open-sse/executors/hpmPilotPolicy.mjs b/open-sse/executors/hpmPilotPolicy.mjs
+new file mode 100644
+index 00000000..0fd6dd27
+--- /dev/null
++++ b/open-sse/executors/hpmPilotPolicy.mjs
+@@ -0,0 +1,13 @@
++// HPM pilot: fail closed for all other providers.
++export function isHpmPilotProvider(provider) {
++  return provider === "xkiro";
++}
++
++export function assertHpmPilotProvider(provider) {
++  if (!isHpmPilotProvider(provider)) {
++    throw Object.assign(
++      new Error("HPM STRICT_ZERO_COST: provider blocked"),
++      { status: 403 }
++    );
++  }
++}
+diff --git a/open-sse/executors/index.ts b/open-sse/executors/index.ts
+index 0d8e5425..fac2cd1b 100644
+--- a/open-sse/executors/index.ts
++++ b/open-sse/executors/index.ts
+@@ -1,3 +1,4 @@
++import { assertHpmPilotProvider } from "./hpmPilotPolicy.mjs";
+ import { SEARCH_PROVIDERS } from "../config/searchRegistry.ts";
+ import { SearchProviderChatError } from "../utils/searchProviderChatError.ts";
+ import { isDecisionsOnlyProvider } from "../config/decisionsProviders.ts";
+@@ -236,6 +237,7 @@ const CHAT_UNSUPPORTED_CLOUD_AGENT_PROVIDERS = new Set(["jules"]);
+ const CHAT_UNSUPPORTED_SEARCH_PROVIDERS = new Set(Object.keys(SEARCH_PROVIDERS));
+ 
+ export async function getExecutor(provider: string): Promise<BaseExecutor> {
++  assertHpmPilotProvider(provider);
+   assertMicrosoftDesignerWebProviderAvailable(provider);
+   assertRuntimeProviderAvailable(provider);
+   assertCommonChatGptWebProviderAvailable(provider);
+diff --git a/open-sse/executors/xkiroHpmDispatch.mjs b/open-sse/executors/xkiroHpmDispatch.mjs
+new file mode 100644
+index 00000000..580760be
+--- /dev/null
++++ b/open-sse/executors/xkiroHpmDispatch.mjs
+@@ -0,0 +1,127 @@
++import {
++  validateXkiroHpmCatalog,
++  HPM_XKIRO_MODEL
++} from "../../src/lib/providers/validation/xkiroHpm.mjs";
++
++const ENDPOINT = "https://api.xkiro.com/v1/chat/completions";
++const LOCK = Symbol.for("hpm.xkiro.dispatch.lock");
++const ALLOWED = new Set([
++  "model", "messages", "max_tokens", "stream",
++  "temperature", "top_p", "stop"
++]);
++
++function blocked() {
++  throw new Error("HPM STRICT_ZERO_COST: dispatch blocked");
++}
++
++export async function guardXkiroDispatch(
++  url, init, credentials, send,
++  fetchImpl = globalThis.fetch
++) {
++  if (globalThis[LOCK]) blocked();
++
++  if (url !== ENDPOINT ||
++      init.method !== "POST" ||
++      typeof init.body !== "string" ||
++      init.signal?.aborted) blocked();
++
++  const key = credentials?.apiKey;
++  const headers = new Headers(init.headers);
++
++  if (typeof key !== "string" || !key ||
++      headers.get("authorization") !== `Bearer ${key}`)
++    blocked();
++
++  if (new TextEncoder().encode(init.body).length > 32768)
++    blocked();
++
++  let body;
++  try {
++    body = JSON.parse(init.body);
++  } catch {
++    blocked();
++  }
++
++  if (!body || body.model !== HPM_XKIRO_MODEL ||
++      Object.keys(body).some(k => !ALLOWED.has(k)) ||
++      (body.stream !== undefined && body.stream !== false))
++    blocked();
++
++  if (!Array.isArray(body.messages) ||
++      !body.messages.length ||
++      !body.messages.every(m =>
++        m && ["system","user","assistant"].includes(m.role) &&
++        typeof m.content === "string" &&
++        Object.keys(m).every(k => ["role","content"].includes(k))
++      )) blocked();
++
++  const limit = body.max_tokens ?? 256;
++
++  if (!Number.isSafeInteger(limit) ||
++      limit < 1 || limit > 512) blocked();
++
++  const payload = JSON.stringify({
++    ...body,
++    max_tokens: limit,
++    stream: false
++  });
++
++  const controller = new AbortController();
++  const signal = AbortSignal.any([
++    controller.signal,
++    AbortSignal.timeout(60000),
++    ...(init.signal ? [init.signal] : [])
++  ]);
++
++  globalThis[LOCK] = true;
++
++  try {
++    const verified = await validateXkiroHpmCatalog(
++      {apiKey:key}, fetchImpl
++    );
++
++    if (!verified.valid || signal.aborted)
++      blocked();
++
++    const response = await send(ENDPOINT, {
++      method:"POST",
++      headers:{
++        Authorization:`Bearer ${key}`,
++        "Content-Type":"application/json",
++        Accept:"application/json"
++      },
++      body:payload,
++      redirect:"error",
++      signal
++    });
++
++    // Consume a bounded clone before releasing the pilot lock.
++    const reader = response.clone().body?.getReader();
++
++    if (reader) {
++      let bytes = 0;
++      try {
++        while (true) {
++          const {done,value} = await reader.read();
++          if (done) break;
++          bytes += value.byteLength;
++          if (bytes > 2097152 || signal.aborted) {
++            controller.abort();
++            blocked();
++          }
++        }
++      } catch {
++        controller.abort();
++        void reader.cancel().catch(() => {});
++        void response.body?.cancel().catch(() => {});
++        blocked();
++      } finally {
++        reader.releaseLock();
++      }
++    }
++
++    return response;
++  } finally {
++    delete globalThis[LOCK];
++  }
++}
+diff --git a/src/app/api/providers/route.ts b/src/app/api/providers/route.ts
+index ab01ceea..da7c5142 100644
+--- a/src/app/api/providers/route.ts
++++ b/src/app/api/providers/route.ts
+@@ -1,3 +1,4 @@
++import { isHpmPilotProvider } from "@omniroute/open-sse/executors/hpmPilotPolicy.mjs";
+ import { projectProviderPrefixCollisions } from "@/lib/providers/providerPrefixCollision";
+ import { getAllProviderLimitsCache } from "@/lib/db/providerLimits";
+ import {
+@@ -252,6 +253,12 @@ export async function POST(request: Request) {
+       proxyEnabled,
+     } = validation.data;
+     const provider = resolveProviderId(requestedProvider);
++    if (!isHpmPilotProvider(provider)) {
++      return NextResponse.json(
++        { error: "HPM pilot: provider blocked" },
++        { status: 403 }
++      );
++    }
+     if (provider === "cloudflare-ai" && Object.hasOwn(body, "accountId")) {
+       return NextResponse.json(
+         {
+diff --git a/src/lib/providers/validation.ts b/src/lib/providers/validation.ts
+index 17319822..3b1bd281 100644
+--- a/src/lib/providers/validation.ts
++++ b/src/lib/providers/validation.ts
+@@ -1,3 +1,4 @@
++import { isHpmPilotProvider } from "@omniroute/open-sse/executors/hpmPilotPolicy.mjs";
+ import { getEmbeddingProvider } from "@omniroute/open-sse/config/embeddingRegistry.ts";
+ import { getRegistryEntry } from "@omniroute/open-sse/config/providerRegistry.ts";
+ import {
+@@ -27,6 +28,7 @@ import {
+   resolveBaseUrl,
+ } from "./validation/urlHelpers";
+ import { toValidationErrorResult } from "./validation/transport";
++import { validateXkiroHpmCatalog } from "./validation/xkiroHpm.mjs";
+ import { isCustomJsonProviderData, validateCustomJsonConnection } from "./validation/customJson";
+ import { validateOpencodeProvider } from "./validation/opencode";
+ import { validateCloudflareAiProvider } from "./validation/cloudflareAi";
+@@ -200,6 +202,13 @@ export async function validateProviderApiKey({
+   credentials = {},
+ }: any) {
+   provider = typeof provider === "string" ? resolveProviderId(provider) : provider;
++  if (!isHpmPilotProvider(provider)) {
++    return {
++      valid: false,
++      error: "HPM pilot: provider blocked",
++      unsupported: false
++    };
++  }
+   const requiresApiKey = !providerAllowsOptionalApiKey(provider);
+   const isLocal = isLocalProvider(provider);
+ 
+@@ -241,6 +250,7 @@ export async function validateProviderApiKey({
+ 
+   // ── Specialty provider validation ──
+   const SPECIALTY_VALIDATORS = {
++    xkiro: validateXkiroHpmCatalog,
+     "cloudflare-ai": validateCloudflareAiProvider,
+     "v0-vercel": ({ apiKey, providerSpecificData }: any) =>
+       validateV0VercelProvider({ apiKey, providerSpecificData, isLocal }),
+diff --git a/src/lib/providers/validation/xkiroHpm.mjs b/src/lib/providers/validation/xkiroHpm.mjs
+new file mode 100644
+index 00000000..68e90f30
+--- /dev/null
++++ b/src/lib/providers/validation/xkiroHpm.mjs
+@@ -0,0 +1,87 @@
++const ZERO = /^(?:0)(?:\.0+)?$/;
++const isZero = (v) => v === 0 || (typeof v === "string" && ZERO.test(v));
++const reject = () => ({ valid: false, error: "xKiro free account not verified", unsupported: false });
++
++export async function validateXkiroHpm({ apiKey }, fetchImpl = globalThis.fetch) {
++  if (typeof apiKey !== "string" || !apiKey.trim()) return reject();
++  try {
++    const res = await fetchImpl("https://api.xkiro.com/v1/usage", {
++      method: "GET",
++      redirect: "error",
++      signal: AbortSignal.timeout(15000),
++      headers: {
++        Authorization: `Bearer ${apiKey}`,
++        Accept: "application/json"
++      },
++    });
++    if (res.status !== 200) return reject();
++    const d = await res.json();
++
++    if (d.object !== "usage" ||
++        !Object.hasOwn(d, "plan") ||
++        !Object.hasOwn(d, "wallet") ||
++        ![null, "free"].includes(d.plan) ||
++        !Array.isArray(d.windows) ||
++        d.windows.length !== 0) return reject();
++
++    if (d.wallet !== null &&
++        (!isZero(d.wallet.balance_usd) ||
++         !isZero(d.wallet.held_usd))) return reject();
++
++    const {
++      used_today: used,
++      limit_per_day: limit,
++      remaining
++    } = d.free_tokens;
++
++    if (![used, limit, remaining].every(Number.isSafeInteger) ||
++        used < 0 || limit <= 0 || remaining <= 0 ||
++        used + remaining !== limit) return reject();
++
++    return {
++      valid: true,
++      error: null,
++      unsupported: false,
++      method: "xkiro_usage_only"
++    };
++  } catch {
++    return reject();
++  }
++}
++
++
++export const HPM_XKIRO_MODEL = "sensenova/sensenova-6.8-flash-lite";
++
++export async function validateXkiroHpmCatalog({ apiKey }, fetchImpl = globalThis.fetch) {
++  const account = await validateXkiroHpm({ apiKey }, fetchImpl);
++  if (!account.valid) return account;
++
++  try {
++    const res = await fetchImpl("https://api.xkiro.com/v1/models", {
++      method: "GET",
++      redirect: "error",
++      signal: AbortSignal.timeout(15000),
++      headers: {
++        Authorization: `Bearer ${apiKey}`,
++        Accept: "application/json"
++      }
++    });
++
++    if (res.status !== 200) return reject();
++
++    const d = await res.json();
++    if (!Array.isArray(d.data)) return reject();
++
++    const matches = d.data.filter(m => m?.id === HPM_XKIRO_MODEL);
++
++    if (matches.length !== 1 ||
++        matches[0].access_tier !== "free") return reject();
++
++    return {
++      ...account,
++      method: "xkiro_usage_and_catalog"
++    };
++  } catch {
++    return reject();
++  }
++}
+diff --git a/tests/unit/hpm-pilot-policy.test.mjs b/tests/unit/hpm-pilot-policy.test.mjs
+new file mode 100644
+index 00000000..80e923ca
+--- /dev/null
++++ b/tests/unit/hpm-pilot-policy.test.mjs
+@@ -0,0 +1,58 @@
++import test from "node:test";
++import assert from "node:assert/strict";
++import { readFileSync } from "node:fs";
++import {
++  isHpmPilotProvider,
++  assertHpmPilotProvider
++} from "../../open-sse/executors/hpmPilotPolicy.mjs";
++
++test("xkiro allowed", () => {
++  assert.equal(isHpmPilotProvider("xkiro"), true);
++  assert.doesNotThrow(() => assertHpmPilotProvider("xkiro"));
++});
++
++for (const provider of [
++  "openai", "groq", "gemini", "openrouter",
++  "openai-compatible-test", "xKiro", "", null
++]) {
++  test(`blocked provider: ${provider}`, () => {
++    assert.equal(isHpmPilotProvider(provider), false);
++    assert.throws(
++      () => assertHpmPilotProvider(provider),
++      /provider blocked/
++    );
++  });
++}
++
++const wiring = [
++  [
++    "open-sse/executors/index.ts",
++    "assertHpmPilotProvider(provider);"
++  ],
++  [
++    "open-sse/executors/defaultResolver.ts",
++    "assertHpmPilotProvider(provider);"
++  ],
++  [
++    "open-sse/executors/dispatchPin.ts",
++    "assertHpmPilotProvider(provider);"
++  ],
++  [
++    "src/lib/providers/validation.ts",
++    "if (!isHpmPilotProvider(provider))"
++  ],
++  [
++    "src/app/api/providers/route.ts",
++    "if (!isHpmPilotProvider(provider))"
++  ]
++];
++
++for (const [file, expected] of wiring) {
++  test(`source wiring: ${file}`, () => {
++    const source = readFileSync(
++      new URL("../../" + file, import.meta.url),
++      "utf8"
++    );
++    assert.ok(source.includes(expected));
++  });
++}
+diff --git a/tests/unit/hpm-xkiro-catalog.test.mjs b/tests/unit/hpm-xkiro-catalog.test.mjs
+new file mode 100644
+index 00000000..4f41ebca
+--- /dev/null
++++ b/tests/unit/hpm-xkiro-catalog.test.mjs
+@@ -0,0 +1,64 @@
++import test from "node:test";
++import assert from "node:assert/strict";
++import {
++  validateXkiroHpmCatalog,
++  HPM_XKIRO_MODEL as model
++} from "../../src/lib/providers/validation/xkiroHpm.mjs";
++
++const quota = {
++  object: "usage",
++  plan: null,
++  wallet: null,
++  windows: [],
++  free_tokens: {
++    used_today: 0,
++    limit_per_day: 500000,
++    remaining: 500000
++  }
++};
++
++const free = {id: model, access_tier: "free"};
++
++for (const [name, data, status, expected] of [
++  ["free", [free], 200, true],
++  ["missing", [], 200, false],
++  ["paid", [{...free, access_tier:"paid"}], 200, false],
++  ["unknown tier", [{id:model}], 200, false],
++  ["duplicate", [free,free], 200, false],
++  ["malformed", null, 200, false],
++  ["HTTP 503", [free], 503, false],
++  ["redirect", [free], 302, false],
++  ["network failure", [free], 0, false]
++]) {
++  test(name, async () => {
++    const calls = [];
++    const result = await validateXkiroHpmCatalog(
++      {apiKey:"fake"},
++      async (url, init) => {
++        calls.push([url,init.method,init.redirect]);
++        if (url.endsWith("/usage"))
++          return new Response(JSON.stringify(quota));
++        if (!status) throw Error("offline");
++        return new Response(JSON.stringify({data}), {status});
++      }
++    );
++    assert.equal(result.valid, expected);
++    assert.deepEqual(calls, [
++      ["https://api.xkiro.com/v1/usage","GET","error"],
++      ["https://api.xkiro.com/v1/models","GET","error"]
++    ]);
++  });
++}
++
++test("paid account skips catalog", async () => {
++  let calls = 0;
++  const r = await validateXkiroHpmCatalog(
++    {apiKey:"fake"},
++    async () => {
++      calls++;
++      return new Response(JSON.stringify({...quota,plan:"pro"}));
++    }
++  );
++  assert.equal(r.valid,false);
++  assert.equal(calls,1);
++});
+diff --git a/tests/unit/hpm-xkiro-dispatch.test.mjs b/tests/unit/hpm-xkiro-dispatch.test.mjs
+new file mode 100644
+index 00000000..f34693be
+--- /dev/null
++++ b/tests/unit/hpm-xkiro-dispatch.test.mjs
+@@ -0,0 +1,84 @@
++import test from "node:test";
++import assert from "node:assert/strict";
++import { guardXkiroDispatch } from "../../open-sse/executors/xkiroHpmDispatch.mjs";
++
++const url = "https://api.xkiro.com/v1/chat/completions";
++const model = "sensenova/sensenova-6.8-flash-lite";
++const credentials = {apiKey:"fake"};
++const init = {
++  method:"POST",
++  headers:{Authorization:"Bearer fake"},
++  body:JSON.stringify({model, messages:[{role:"user",content:"test"}]})
++};
++
++const quota = {
++  object:"usage",
++  plan:null,
++  wallet:null,
++  windows:[],
++  free_tokens:{
++    used_today:0,
++    limit_per_day:500000,
++    remaining:500000
++  }
++};
++
++const catalog = {data:[{id:model,access_tier:"free"}]};
++
++for (const [name, changes, allowed] of [
++  ["valid dispatch", {}, true],
++  ["wrong URL", {url:"https://example.com"}, false],
++  ["wrong method", {method:"GET"}, false],
++  ["paid model", {body:{model:"paid-model"}}, false],
++  ["fallback models", {body:{model,models:["paid"]}}, false],
++  ["wrong credential", {key:"other"}, false],
++  ["paid account", {quota:{...quota,plan:"pro"}}, false],
++  ["empty quota", {quota:{...quota,free_tokens:{
++    used_today:500000,limit_per_day:500000,remaining:0
++  }}}, false],
++  ["paid catalog", {catalog:{data:[{
++    id:model,access_tier:"paid"
++  }]}}, false],
++  ["network failure", {offline:true}, false],
++  ["aborted request", {aborted:true}, false]
++]) {
++  test(name, async () => {
++    let sent = 0;
++
++    const request = {
++      ...init,
++      ...(changes.method ? {method:changes.method} : {}),
++      ...(changes.body ? {body:JSON.stringify(changes.body)} : {}),
++      ...(changes.aborted ? {signal:AbortSignal.abort()} : {})
++    };
++
++    const run = () => guardXkiroDispatch(
++      changes.url ?? url,
++      request,
++      {apiKey:changes.key ?? credentials.apiKey},
++      async (u, opts) => {
++        sent++;
++        assert.equal(u,url);
++        assert.equal(opts.redirect,"error");
++        return new Response("{}");
++      },
++      async (u, opts) => {
++        assert.equal(opts.method,"GET");
++        if (changes.offline) throw Error("offline");
++        return new Response(JSON.stringify(
++          u.endsWith("/usage")
++            ? changes.quota ?? quota
++            : changes.catalog ?? catalog
++        ));
++      }
++    );
++
++    if (allowed) {
++      await run();
++      assert.equal(sent,1);
++    } else {
++      await assert.rejects(run,/dispatch blocked/);
++      assert.equal(sent,0);
++    }
++  });
++}
+diff --git a/tests/unit/hpm-xkiro-hardening.test.mjs b/tests/unit/hpm-xkiro-hardening.test.mjs
+new file mode 100644
+index 00000000..d6018f40
+--- /dev/null
++++ b/tests/unit/hpm-xkiro-hardening.test.mjs
+@@ -0,0 +1,111 @@
++import test from "node:test";
++import assert from "node:assert/strict";
++import {guardXkiroDispatch as guard} from "../../open-sse/executors/xkiroHpmDispatch.mjs";
++
++const url = "https://api.xkiro.com/v1/chat/completions";
++const model = "sensenova/sensenova-6.8-flash-lite";
++const body = {model,messages:[{role:"user",content:"test"}]};
++const quota = {
++  object:"usage",plan:null,wallet:null,windows:[],
++  free_tokens:{
++    used_today:0,limit_per_day:500000,remaining:500000
++  }
++};
++
++const request = (b = body) => ({
++  method:"POST",
++  headers:{Authorization:"Bearer fake"},
++  body:JSON.stringify(b)
++});
++
++const lookup = async u => new Response(JSON.stringify(
++  u.endsWith("/usage") ? quota :
++  {data:[{id:model,access_tier:"free"}]}
++));
++
++const send = async () => new Response("{}");
++const run = (init, s = send, f = lookup) =>
++  guard(url,init,{apiKey:"fake"},s,f);
++
++for (const [name,b] of [
++  ["streaming",{...body,stream:true}],
++  ["tools",{...body,tools:[]}],
++  ["alternate token parameter",{...body,max_completion_tokens:2}],
++  ["excess tokens",{...body,max_tokens:513}],
++  ["invalid role",{...body,messages:[{role:"tool",content:"x"}]}],
++  ["oversized input",{...body,messages:[{role:"user",content:"x".repeat(40000)}]}],
++  ["empty messages",{...body,messages:[]}]
++]) {
++  test(name, async () => {
++    let sent = 0;
++    await assert.rejects(
++      () => run(request(b),async () => {
++        sent++;
++        return new Response("{}");
++      }), /dispatch blocked/
++    );
++    assert.equal(sent,0);
++  });
++}
++
++test("concurrent dispatch blocked",async () => {
++  let release, started;
++  const waiting = new Promise(r => {release=r});
++  const ready = new Promise(r => {started=r});
++
++  const first = run(request(),async () => {
++    started();
++    await waiting;
++    return new Response("{}");
++  });
++
++  await ready;
++  try {
++    await assert.rejects(
++      () => run(request()),/dispatch blocked/
++    );
++  } finally {
++    release();
++    await first;
++  }
++});
++
++test("every attempt rechecks quota",async () => {
++  let calls = 0;
++  const f = async u => {calls++;return lookup(u)};
++  await run(request(),send,f);
++  await run(request(),send,f);
++  assert.equal(calls,4);
++});
++
++test("payload snapshot and token limit",async () => {
++  const init = request();
++  await run(init,async (u,opts) => {
++    const b = JSON.parse(opts.body);
++    assert.equal(b.model,model);
++    assert.equal(b.max_tokens,256);
++    assert.equal(b.stream,false);
++    return new Response("{}");
++  },async u => {
++    init.body = JSON.stringify({model:"paid"});
++    return lookup(u);
++  });
++});
++
++test("abort during validation",async () => {
++  const c = new AbortController();
++  await assert.rejects(
++    () => run({...request(),signal:c.signal},send,async u => {
++      c.abort();
++      return lookup(u);
++    }),/dispatch blocked/
++  );
++});
++
++test("oversized response",async () => {
++  await assert.rejects(
++    () => run(request(),async () =>
++      new Response("x".repeat(2097153))
++    ),/dispatch blocked/
++  );
++});
+diff --git a/tests/unit/hpm-xkiro-validation.test.mjs b/tests/unit/hpm-xkiro-validation.test.mjs
+new file mode 100644
+index 00000000..d716af91
+--- /dev/null
++++ b/tests/unit/hpm-xkiro-validation.test.mjs
+@@ -0,0 +1,55 @@
++import test from "node:test";
++import assert from "node:assert/strict";
++import { validateXkiroHpm } from "../../src/lib/providers/validation/xkiroHpm.mjs";
++
++const good = {
++  object: "usage",
++  plan: null,
++  wallet: null,
++  windows: [],
++  free_tokens: {
++    used_today: 0,
++    limit_per_day: 500000,
++    remaining: 500000
++  }
++};
++
++for (const [name, data, status, expected] of [
++  ["free account", good, 200, true],
++  ["paid plan", {...good, plan: "pro"}, 200, false],
++  ["funded wallet", {...good, wallet: {balance_usd: "1", held_usd: "0"}}, 200, false],
++  ["reserved funds", {...good, wallet: {balance_usd: "0", held_usd: "1"}}, 200, false],
++  ["paid windows", {...good, windows: [{}]}, 200, false],
++  ["exhausted quota", {...good, free_tokens: {used_today: 500000, limit_per_day: 500000, remaining: 0}}, 200, false],
++  ["invalid quota", {...good, free_tokens: {}}, 200, false],
++  ["unknown schema", {}, 200, false],
++  ["unauthorized", good, 401, false],
++  ["rate limited", good, 429, false],
++  ["server error", good, 503, false],
++  ["redirect", good, 302, false],
++]) {
++  test(name, async () => {
++    const calls = [];
++    const result = await validateXkiroHpm(
++      {apiKey: "fake-test-key"},
++      async (url, init) => {
++        calls.push([url, init.method, init.redirect]);
++        return new Response(JSON.stringify(data), {status});
++      }
++    );
++    assert.equal(result.valid, expected);
++    assert.deepEqual(calls, [
++      ["https://api.xkiro.com/v1/usage", "GET", "error"]
++    ]);
++  });
++}
++
++test("network failure never falls back", async () => {
++  let calls = 0;
++  const result = await validateXkiroHpm(
++    {apiKey: "fake-test-key"},
++    async () => { calls++; throw Error("offline"); }
++  );
++  assert.equal(result.valid, false);
++  assert.equal(calls, 1);
++});
